@@ -86,22 +86,41 @@ typedef struct {
 } ieee80211_mac_hdr_t;
 
 // ── Shared counters ────────────────────────────────────────
-volatile uint32_t g_tx_pkts  = 0;
-volatile uint32_t g_rx_pkts  = 0;
-volatile uint32_t g_tx_bytes = 0;
-volatile uint32_t g_rx_bytes = 0;
-volatile uint32_t g_mgmt     = 0;
-volatile uint32_t g_data     = 0;
-volatile uint32_t g_rssi_sum = 0;
-volatile uint32_t g_rssi_cnt = 0;
-volatile uint32_t g_jit_sum  = 0;
-volatile uint32_t g_last_us  = 0;
+volatile uint32_t g_total_pkts     = 0;
+volatile uint32_t g_tx_pkts        = 0;
+volatile uint32_t g_rx_pkts        = 0;
+volatile uint32_t g_tx_bytes       = 0;
+volatile uint32_t g_rx_bytes       = 0;
+volatile uint32_t g_mgmt           = 0;
+volatile uint32_t g_data           = 0;
+volatile uint32_t g_ignored_pkts   = 0;
+volatile uint32_t g_malformed_pkts = 0;
+volatile uint32_t g_rssi_sum       = 0;
+volatile uint32_t g_rssi_cnt       = 0;
+volatile uint32_t g_jit_sum        = 0;
+volatile uint32_t g_last_us        = 0;
+volatile uint32_t g_own_rssi_sum   = 0;
+volatile uint32_t g_own_rssi_cnt   = 0;
+volatile uint32_t g_own_jit_sum    = 0;
+volatile uint32_t g_own_last_us    = 0;
+volatile uint32_t g_tcp_pkts       = 0;
+volatile uint32_t g_udp_pkts       = 0;
+volatile uint32_t g_icmp_pkts      = 0;
+// Diagnostic only — third-party channel traffic, NOT fed into features.
+volatile uint32_t g_thirdparty_pkts = 0;
 
 uint8_t g_own_mac[6];
 
 // ── Sniffer callback ───────────────────────────────────────
-// Counts ALL packets on the channel — not just ESP32's own traffic.
-// This allows detecting high packet rates from any device on network.
+// FIX: previously counted ALL packets on the channel (any nearby
+// device's traffic) into g_rx_pkts/g_rx_bytes. That inflated
+// packet_rate/byte_rate far beyond what the NN was trained on (which
+// reflects a single device's own connection stats), causing the model
+// to saturate near 1.0 confidence on ordinary ambient WiFi chatter.
+// Now only frames actually addressed to/from this ESP32 are counted
+// into the anomaly-detection features. Third-party frames are still
+// tallied separately (g_thirdparty_pkts) for visibility, but never
+// feed the z-score or NN input.
 void IRAM_ATTR sniffer_cb(void* buf, wifi_promiscuous_pkt_type_t type)
 {
     wifi_promiscuous_pkt_t* p = (wifi_promiscuous_pkt_t*)buf;
@@ -112,12 +131,14 @@ void IRAM_ATTR sniffer_cb(void* buf, wifi_promiscuous_pkt_type_t type)
 
     portENTER_CRITICAL_ISR(&snifferMux);
 
+    g_total_pkts++;
+
     // Jitter tracking
     if (g_last_us != 0)
         g_jit_sum += (now - g_last_us);
     g_last_us = now;
 
-    // RSSI tracking
+    // RSSI tracking for all captured frames
     g_rssi_sum += abs(rssi);
     g_rssi_cnt++;
 
@@ -128,36 +149,62 @@ void IRAM_ATTR sniffer_cb(void* buf, wifi_promiscuous_pkt_type_t type)
     }
 
     if (type != WIFI_PKT_DATA) {
+        g_ignored_pkts++;
         portEXIT_CRITICAL_ISR(&snifferMux);
         return;
     }
 
     g_data++;
 
-    // ── Count ALL data packets on channel ──────────────────
-    // Previously only counted ESP32's own TX/RX which gave pkt=0
-    // when flood traffic was destined for other IPs.
-    // Now we count everything — any traffic spike = anomaly.
-    if (len >= sizeof(ieee80211_mac_hdr_t)) {
-        const ieee80211_mac_hdr_t* h =
-            (const ieee80211_mac_hdr_t*)p->payload;
+    // ── Count only OWN traffic ──────────────────────────────
+    if (len < sizeof(ieee80211_mac_hdr_t)) {
+        g_malformed_pkts++;
+        portEXIT_CRITICAL_ISR(&snifferMux);
+        return;
+    }
 
-        bool is_own_tx = memcmp(h->addr2, g_own_mac, 6) == 0;
-        bool is_own_rx = memcmp(h->addr1, g_own_mac, 6) == 0;
+    const ieee80211_mac_hdr_t* h =
+        (const ieee80211_mac_hdr_t*)p->payload;
+
+    bool is_own_tx = memcmp(h->addr2, g_own_mac, 6) == 0;
+    bool is_own_rx = memcmp(h->addr1, g_own_mac, 6) == 0;
+
+    if (is_own_tx || is_own_rx) {
+        if (g_own_last_us != 0)
+            g_own_jit_sum += (now - g_own_last_us);
+        g_own_last_us = now;
+        g_own_rssi_sum += abs(rssi);
+        g_own_rssi_cnt++;
 
         if (is_own_tx) {
-            // ESP32 sending — count as TX
             g_tx_pkts++;
             g_tx_bytes += len;
-        } else if (is_own_rx) {
-            // ESP32 receiving — count as RX
-            g_rx_pkts++;
-            g_rx_bytes += len;
         } else {
-            // Third-party traffic on same channel — count as RX
-            // This is what flood.py generates
             g_rx_pkts++;
             g_rx_bytes += len;
+        }
+    } else {
+        // Third-party traffic on the same channel — do NOT feed
+        // this into the flow features. Kept only as a diagnostic
+        // counter so you can still see channel activity level.
+        g_thirdparty_pkts++;
+        portEXIT_CRITICAL_ISR(&snifferMux);
+        return;
+    }
+
+    // ── Try to derive L3 protocol counts for diagnostics.
+    // This is a best-effort parse from an 802.11 data frame.
+    if (len >= sizeof(ieee80211_mac_hdr_t) + 14) {
+        const uint8_t* payload = p->payload + sizeof(ieee80211_mac_hdr_t);
+        // Check for LLC/SNAP header: DSAP=0xAA, SSAP=0xAA, Control=0x03
+        if (payload[0] == 0xAA && payload[1] == 0xAA && payload[2] == 0x03) {
+            const uint8_t* ip = payload + 8;
+            if (ip[0] == 0x45 && len >= sizeof(ieee80211_mac_hdr_t) + 34) {
+                uint8_t proto = ip[9];
+                if (proto == 6) g_tcp_pkts++;
+                else if (proto == 17) g_udp_pkts++;
+                else if (proto == 1) g_icmp_pkts++;
+            }
         }
     }
 
@@ -177,11 +224,27 @@ public:
     void reset()
     {
         portENTER_CRITICAL(&snifferMux);
-        g_tx_pkts = g_rx_pkts = 0;
-        g_tx_bytes = g_rx_bytes = 0;
-        g_mgmt = g_data = 0;
-        g_rssi_sum = g_rssi_cnt = 0;
-        g_jit_sum = g_last_us = 0;
+        g_total_pkts     = 0;
+        g_tx_pkts        = 0;
+        g_rx_pkts        = 0;
+        g_tx_bytes       = 0;
+        g_rx_bytes       = 0;
+        g_mgmt           = 0;
+        g_data           = 0;
+        g_ignored_pkts   = 0;
+        g_malformed_pkts = 0;
+        g_rssi_sum       = 0;
+        g_rssi_cnt       = 0;
+        g_jit_sum        = 0;
+        g_last_us        = 0;
+        g_own_rssi_sum   = 0;
+        g_own_rssi_cnt   = 0;
+        g_own_jit_sum    = 0;
+        g_own_last_us    = 0;
+        g_tcp_pkts       = 0;
+        g_udp_pkts       = 0;
+        g_icmp_pkts      = 0;
+        g_thirdparty_pkts = 0;
         portEXIT_CRITICAL(&snifferMux);
         t0 = millis();
     }
@@ -194,9 +257,9 @@ public:
         uint32_t txb  = g_tx_bytes;
         uint32_t rxb  = g_rx_bytes;
         uint32_t mgmt = g_mgmt;
-        uint32_t rs   = g_rssi_sum;
-        uint32_t rc   = g_rssi_cnt;
-        uint32_t js   = g_jit_sum;
+        uint32_t rs   = g_own_rssi_sum;
+        uint32_t rc   = g_own_rssi_cnt;
+        uint32_t js   = g_own_jit_sum;
         portEXIT_CRITICAL(&snifferMux);
 
         FlowFeatures f;
@@ -275,7 +338,8 @@ inline bool startSniffer()
     uint8_t ch;
     wifi_second_chan_t sc;
     esp_wifi_get_channel(&ch, &sc);
-    Serial.printf("[SNIFFER] Running on channel %d\n", ch);
+    Serial.printf("[WIFI] Channel = %d\n", ch);
+    Serial.printf("[SNIFFER] Promiscuous filter = 0x%02X\n", filt.filter_mask);
 
     return true;
 }

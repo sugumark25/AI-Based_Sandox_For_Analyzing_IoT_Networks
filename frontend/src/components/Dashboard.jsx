@@ -3,7 +3,7 @@ import {
   LineChart, Line, XAxis, YAxis, CartesianGrid,
   Tooltip, Legend, ResponsiveContainer,
 } from "recharts";
-import { fetchStats } from "../services/api";
+import { fetchStats, fetchServiceStatus, getSocket } from "../services/api";
 
 const REFRESH_MS = 3000;
 
@@ -141,11 +141,13 @@ function ThemeToggle({ darkMode, onToggle }) {
 }
 
 export default function Dashboard({ onNavigate }) {
-  const [stats,    setStats]    = useState(null);
-  const [history,  setHistory]  = useState([]);
-  const [error,    setError]    = useState(null);
-  const [tick,     setTick]     = useState(0);
-  const [darkMode, setDarkMode] = useState(true);
+  const [stats,         setStats]         = useState(null);
+  const [service,       setService]       = useState(null);
+  const [socketConnected, setSocketConnected] = useState(false);
+  const [history,       setHistory]       = useState([]);
+  const [error,         setError]         = useState(null);
+  const [tick,          setTick]          = useState(0);
+  const [darkMode,      setDarkMode]      = useState(true);
   const timerRef = useRef(null);
   const styleRef = useRef(null);
 
@@ -159,8 +161,11 @@ export default function Dashboard({ onNavigate }) {
 
   async function load() {
     try {
-      const s = await fetchStats();
-      setStats(s); setError(null); setTick(n => n + 1);
+      const [s, svc] = await Promise.all([fetchStats(), fetchServiceStatus()]);
+      setStats(s);
+      setService(svc);
+      setError(null);
+      setTick(n => n + 1);
       setHistory(h => {
         const now = new Date();
         const ts  = `${now.getHours().toString().padStart(2,"0")}:`
@@ -168,12 +173,15 @@ export default function Dashboard({ onNavigate }) {
                   + `${now.getSeconds().toString().padStart(2,"0")}`;
         return [...h, {
           time: ts,
-          attacks: s.attack_records ?? 0,
-          normal:  s.normal_records  ?? 0,
-          sensors: s.sensor_total    ?? 0,
+          attacks: s.flows?.attack_count ?? 0,
+          normal:  s.flows?.normal_count ?? 0,
+          sensors: s.sensors?.total_readings ?? 0,
         }].slice(-40);
       });
-    } catch { setError("Backend unreachable"); }
+    } catch (e) { 
+      console.error("Error loading stats:", e);
+      setError("Backend unreachable"); 
+    }
   }
 
   useEffect(() => {
@@ -182,7 +190,28 @@ export default function Dashboard({ onNavigate }) {
     return () => clearInterval(timerRef.current);
   }, []);
 
-  const attackRate  = stats ? (stats.attack_records / Math.max(stats.total_records, 1)) * 100 : 0;
+  useEffect(() => {
+    const socket = getSocket();
+    const handleConnect = () => setSocketConnected(true);
+    const handleDisconnect = () => setSocketConnected(false);
+
+    socket.on("connect", handleConnect);
+    socket.on("disconnect", handleDisconnect);
+
+    if (socket && socket.connected) {
+      setSocketConnected(true);
+    }
+
+    return () => {
+      socket.off("connect", handleConnect);
+      socket.off("disconnect", handleDisconnect);
+    };
+  }, []);
+
+  const total = stats?.flows?.total_flows ?? 0;
+  const attacks = stats?.flows?.attack_count ?? 0;
+  const normal = stats?.flows?.normal_count ?? 0;
+  const attackRate = total > 0 ? (attacks / total) * 100 : 0;
   const esp32Accent = stats?.esp32_status === "CONNECTED" ? "green" : stats?.esp32_status === "DISCONNECTED" ? "red" : "amber";
 
   return (
@@ -214,11 +243,11 @@ export default function Dashboard({ onNavigate }) {
 
       {/* Row 1 */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 16, marginBottom: 16 }}>
-        <StatCard label="Total Flows"     value={stats?.total_records?.toLocaleString()}  accent="cyan"  />
-        <StatCard label="Attacks"         value={stats?.attack_records?.toLocaleString()} accent="red"   blink={stats?.attack_records > 0} />
-        <StatCard label="Normal Saved"    value={stats?.normal_records?.toLocaleString()} accent="green" />
-        <StatCard label="Sensor Readings" value={stats?.sensor_total?.toLocaleString()}   accent="cyan"  />
-        <StatCard label="Sensor Alerts"   value={stats?.sensor_alerts?.toLocaleString()}  accent="amber" blink={stats?.sensor_alerts > 0} />
+        <StatCard label="Total Flows"     value={total?.toLocaleString()}  accent="cyan"  />
+        <StatCard label="Attacks"         value={attacks?.toLocaleString()} accent="red"   blink={attacks > 0} />
+        <StatCard label="Normal Saved"    value={normal?.toLocaleString()} accent="green" />
+        <StatCard label="Sensor Readings" value={(stats?.sensors?.total_readings ?? 0)?.toLocaleString()}   accent="cyan"  />
+        <StatCard label="Sensor Alerts"   value={(stats?.sensors?.alerts ?? 0)?.toLocaleString()}  accent="amber" blink={(stats?.sensors?.alerts ?? 0) > 0} />
       </div>
 
       {/* Row 2 */}
@@ -230,6 +259,15 @@ export default function Dashboard({ onNavigate }) {
         <StatCard label="Attack Rate"   value={`${attackRate.toFixed(2)}%`} accent={attackRate > 40 ? "red" : attackRate > 20 ? "amber" : "green"} />
       </div>
 
+      {/* Service status */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 16, marginBottom: 24 }}>
+        <StatCard label="Backend" value={service ? service.backend.status : "--"} accent="cyan" />
+        <StatCard label="MQTT" value={service?.mqtt?.connected ? "CONNECTED" : "DISCONNECTED"} accent={service?.mqtt?.connected ? "green" : "red"} blink={service?.mqtt?.connected === false} />
+        <StatCard label="Socket" value={socketConnected ? "CONNECTED" : "DISCONNECTED"} accent={socketConnected ? "green" : "red"} blink={!socketConnected} />
+        <StatCard label="Realtime CSV" value={service?.csv?.realtime?.rows != null ? service.csv.realtime.rows.toLocaleString() : "--"} accent="cyan" />
+        <StatCard label="Sensor CSV" value={service?.csv?.sensor?.rows != null ? service.csv.sensor.rows.toLocaleString() : "--"} accent="cyan" />
+      </div>
+
       {/* Gauge + Line chart */}
       <div style={{ display: "grid", gridTemplateColumns: "220px 1fr", gap: 16, marginBottom: 24 }}>
         <div style={{
@@ -238,7 +276,7 @@ export default function Dashboard({ onNavigate }) {
         }}>
           <AttackRateGauge pct={attackRate} />
           <div style={{ fontFamily: "var(--font-body)", fontSize: 12, fontWeight: 500, color: "var(--text-dim)", marginTop: 12, textAlign: "center" }}>
-            {stats?.attack_records ?? 0} attacks / {stats?.total_records ?? 0} total
+            {attacks ?? 0} attacks / {total ?? 0} total
           </div>
         </div>
 

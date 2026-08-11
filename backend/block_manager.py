@@ -321,6 +321,37 @@ class BlockManager:
         
         return [dict(row) for row in rows]
 
+    def get_summary(self) -> dict:
+        """Return a summary of current command statistics."""
+        with _lock:
+            with self._get_conn() as conn:
+                rows = conn.execute("""
+                    SELECT status, COUNT(*) AS count FROM blocking_commands
+                    GROUP BY status
+                """).fetchall()
+                summary = {row["status"]: int(row["count"]) for row in rows}
+                history_count = int(
+                    conn.execute("SELECT COUNT(*) AS count FROM block_history").fetchone()["count"]
+                )
+                pending_range_row = conn.execute("""
+                    SELECT MIN(created_at) AS oldest, MAX(created_at) AS newest
+                    FROM blocking_commands
+                    WHERE status = 'PENDING'
+                """).fetchone()
+
+        return {
+            "total_commands": sum(summary.values()),
+            "pending": summary.get("PENDING", 0),
+            "sent": summary.get("SENT", 0),
+            "executed": summary.get("EXECUTED", 0),
+            "failed": summary.get("FAILED", 0),
+            "history_count": history_count,
+            "pending_range": {
+                "oldest": pending_range_row["oldest"],
+                "newest": pending_range_row["newest"],
+            } if pending_range_row and pending_range_row["oldest"] else None,
+        }
+
     # New helpers for sandbox workflow
     def find_pending_sandbox(self, device_id: str, target: str):
         """Find an existing command that is waiting for sandbox confirmation."""

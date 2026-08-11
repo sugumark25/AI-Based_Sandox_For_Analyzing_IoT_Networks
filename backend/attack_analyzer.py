@@ -115,7 +115,8 @@ class AttackAnalyzer:
     
     @staticmethod
     def generate_blocking_action(
-        attack_type: str, 
+        attack_type: str,
+        features: dict | None = None,
         source_ip: Optional[str] = None,
         source_port: Optional[str] = None,
     ) -> Tuple[str, str]:
@@ -130,36 +131,44 @@ class AttackAnalyzer:
             ("block_port", "443")
             ("drop_traffic", "src_ip:192.168.1.100")
         """
-        
+        features = features or {}
+
         if attack_type == "DDoS":
             if source_ip:
                 return ("block_ip", source_ip)
+            if features.get("proto_tcp"):
+                return ("block_proto", "TCP")
+            if features.get("proto_udp"):
+                return ("block_proto", "UDP")
+            if features.get("proto_icmp"):
+                return ("block_proto", "ICMP")
             return ("drop_traffic_pattern", "high_rate")
-        
+
         elif attack_type == "PortScan":
             if source_ip:
                 return ("block_ip", source_ip)
+            if source_port:
+                return ("block_port", source_port)
+            if features.get("proto_icmp"):
+                return ("block_proto", "ICMP")
             return ("drop_traffic_pattern", "port_scan")
-        
+
         elif attack_type == "ICMP_Sweep":
             if source_ip:
-                return ("block_proto", f"{source_ip}:ICMP")
-            return ("drop_traffic_pattern", "icmp_sweep")
-        
-        elif attack_type == "Botnet_C2":
-            if source_ip and source_port:
-                return ("block_connection", f"{source_ip}:{source_port}")
-            elif source_ip:
-                return ("block_ip", source_ip)
-            return ("drop_traffic_pattern", "botnet_c2")
-        
+                return ("block_proto", "ICMP")
+            return ("block_proto", "ICMP")
+
         else:  # Generic_Attack
             if source_ip:
                 return ("block_ip", source_ip)
+            if features.get("proto_tcp"):
+                return ("block_proto", "TCP")
+            if features.get("proto_udp"):
+                return ("block_proto", "UDP")
             return ("drop_traffic_pattern", "anomaly")
-    
-    @staticmethod
+
     def analyze_and_decide(
+        self,
         result: dict,
         features: dict,
         source_ip: Optional[str] = None,
@@ -205,6 +214,7 @@ class AttackAnalyzer:
         # Generate blocking action
         action, target = AttackAnalyzer.generate_blocking_action(
             attack_type,
+            features=features,
             source_ip=source_ip,
             source_port=source_port
         )

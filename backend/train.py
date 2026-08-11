@@ -221,8 +221,22 @@ def main():
     # ── Step 6: Save metrics ──────────────────────────────────────────────────
     metrics_out = {k: v for k, v in metrics.items() if k != "report"}
     metrics_out["decision_threshold"] = thresh
+    metrics_out["ae_threshold"]       = detector.ae_threshold
     metrics_out["xgb_weight"]         = detector.xgb_weight
     metrics_out["ae_weight"]          = detector.ae_weight
+    metrics_out["train_samples"]      = int(len(X_tr))
+
+    # Also save the XGBoost validation accuracy for later display/loading.
+    try:
+        if getattr(detector, "xgb_calib", None) is not None:
+            xgb_val_proba = detector.xgb_calib.predict_proba(detector._prep(X_val))[:, 1]
+        else:
+            xgb_val_proba = detector.xgb_model.predict_proba(detector._prep(X_val))[:, 1]
+        xgb_val_preds = (xgb_val_proba >= 0.5).astype(int)
+        metrics_out["xgb_val_accuracy"] = round(accuracy_score(y_val, xgb_val_preds), 4)
+    except Exception:
+        metrics_out["xgb_val_accuracy"] = None
+
     json.dump(metrics_out,
               open(os.path.join(MODEL_DIR, "metrics.json"), "w"), indent=2)
 

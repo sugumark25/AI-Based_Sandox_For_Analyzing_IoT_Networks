@@ -1,165 +1,189 @@
 """
 attack_generator.py
 ===================
-Generates real attack traffic on the Windows hotspot network.
-The ESP32 packet sniffer will detect this as anomalous and
-mirror it to the backend via MQTT on iot/edge/attacks/#
+Simple attack generator for testing the IoT Sandbox backend.
 
-Run this on your PC while the ESP32 is running.
+Usage examples:
+  python attack_generator.py --broker 192.168.137.1 --device ESP32E-01 --rate 5 --count 50 --confirm
 
-Usage:
-    python attack_generator.py
-    python attack_generator.py --target 192.168.137.1 --duration 120
+Options:
+  --broker    MQTT broker host (default: localhost)
+  --port      MQTT broker port (default: 1883)
+  --device    Target device id (default: ESP32E-01)
+  --topic     Topic base (flows|mirror) (default: flows)
+  --rate      Messages per second (default: 5)
+  --count     Total messages to send (default: 100)
+  --confirm   Poll backend for pending commands and POST confirm (default: False)
+  --backend   Backend HTTP base (default: http://localhost:5000)
+
+This script publishes benign-looking but high-rate attack flow payloads
+that the backend will treat as edge-declared attacks and (if configured)
+should generate blocking commands which this script can optionally poll
+and confirm to exercise the full block lifecycle.
 """
 
-import socket
-import random
-import time
 import argparse
-import threading
+import json
+import logging
+import sys
+import time
+from datetime import datetime
 
-# ── Config ────────────────────────────────────────────────────────
-TARGET_IP   = "192.168.137.1"   # Windows hotspot gateway (ESP32's broker IP)
-DURATION    = 60                # seconds to run each attack phase
-PACKET_SIZE = 64                # bytes per packet
+try:
+    import paho.mqtt.client as mqtt
+except Exception:
+    mqtt = None
 
-# ── Stats ─────────────────────────────────────────────────────────
-_sent  = 0
-_lock  = threading.Lock()
-_running = True
+try:
+    import requests
+except Exception:
+    requests = None
 
-
-def _print_stats():
-    while _running:
-        time.sleep(5)
-        with _lock:
-            print(f"  [STATS] Packets sent: {_sent}")
-
-
-# ── Attack 1: UDP Flood ───────────────────────────────────────────
-def udp_flood(target_ip: str, duration: int):
-    """
-    High-rate UDP flood — triggers high packet_rate anomaly.
-    This is the most effective at triggering Z-Score detection.
-    """
-    global _sent
-    print(f"\n[ATTACK 1] UDP Flood → {target_ip}  ({duration}s)")
-    print("  Effect: high packet_rate, high byte_rate → Z-Score spike")
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    end  = time.time() + duration
-
-    while time.time() < end:
-        try:
-            payload = random.randbytes(PACKET_SIZE)
-            port    = random.randint(1024, 65535)
-            sock.sendto(payload, (target_ip, port))
-            with _lock:
-                _sent += 1
-        except Exception:
-            pass
-
-    sock.close()
-    print(f"  [DONE] UDP flood complete")
+log = logging.getLogger("attack_generator")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 
-# ── Attack 2: SYN-like TCP Flood ─────────────────────────────────
-def tcp_flood(target_ip: str, duration: int):
-    """
-    Rapid TCP connection attempts — triggers conn_rej / conn_s0 anomaly.
-    """
-    global _sent
-    print(f"\n[ATTACK 2] TCP Flood → {target_ip}  ({duration}s)")
-    print("  Effect: high conn_rej, conn_s0 → anomaly score spike")
+def make_payload(device_id: str, seq: int):
+    now = int(time.time() * 1000)
+    # Simulate a malicious flow: high packet_rate, high byte_rate
+    pkt_count = 100 + (seq % 50)
+    pkt_size = 1000 + (seq % 500)
+    packet_rate = pkt_count * 10
+    byte_rate = packet_rate * pkt_size
 
-    end = time.time() + duration
-
-    while time.time() < end:
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(0.05)
-            port = random.randint(1, 1024)
-            sock.connect_ex((target_ip, port))
-            sock.close()
-            with _lock:
-                _sent += 1
-        except Exception:
-            pass
-
-    print(f"  [DONE] TCP flood complete")
-
-
-# ── Attack 3: ICMP-like Ping Flood ───────────────────────────────
-def icmp_flood(target_ip: str, duration: int):
-    """
-    Rapid small packet bursts — triggers proto_icmp + high packet_rate.
-    """
-    global _sent
-    print(f"\n[ATTACK 3] Burst Flood → {target_ip}  ({duration}s)")
-    print("  Effect: high packet_rate, proto anomaly → Z-Score spike")
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    end  = time.time() + duration
-
-    while time.time() < end:
-        try:
-            for _ in range(100):
-                sock.sendto(b'\x00' * 32, (target_ip, 7))
-            with _lock:
-                _sent += 100
-            time.sleep(0.001)
-        except Exception:
-            pass
-
-    sock.close()
-    print(f"  [DONE] Burst flood complete")
+    payload = {
+        "device_id": device_id,
+        "timestamp": now,
+        "duration": 0.1,
+        "src_bytes": pkt_count * pkt_size,
+        "dst_bytes": 0,
+        "src_pkts": pkt_count,
+        "dst_pkts": 0,
+        "packet_rate": packet_rate,
+        "byte_rate": byte_rate,
+        "bytes_per_pkt": pkt_size,
+        "payload_ratio": 0.0,
+        "proto_tcp": 1,
+        "proto_udp": 0,
+        "proto_icmp": 0,
+        "conn_ok": 0,
+        "conn_s0": 0,
+        "conn_rej": 0,
+        "jitter": 0,
+        "flow_weight": 1.0,
+        "magnitude": float(packet_rate),
+        "variance": 1000.0,
+        # Edge-declared decision so backend honors it even if model disagrees
+        "decision": "ATTACK",
+        "confidence": 0.95,
+        "ml_probability": 0.98,
+        "z_score": 5.0,
+        "features": [float(packet_rate), float(byte_rate), float(pkt_size)]
+    }
+    return payload
 
 
-# ── Main ──────────────────────────────────────────────────────────
-def main():
-    ap = argparse.ArgumentParser(description="Attack traffic generator for ESP32 IDS testing")
-    ap.add_argument("--target",   default=TARGET_IP,  help="Target IP (hotspot gateway)")
-    ap.add_argument("--duration", type=int, default=DURATION, help="Duration per attack phase (seconds)")
-    ap.add_argument("--attack",   choices=["udp", "tcp", "burst", "all"], default="all")
-    args = ap.parse_args()
+def publish_attacks(broker: str, port: int, topic_base: str, device_id: str, rate: float, count: int):
+    if mqtt is None:
+        log.error("paho-mqtt is not installed. Install with: pip install paho-mqtt")
+        return False
 
-    global _running
-
-    print("=" * 55)
-    print("  ESP32 Attack Traffic Generator")
-    print("=" * 55)
-    print(f"  Target   : {args.target}")
-    print(f"  Duration : {args.duration}s per phase")
-    print(f"  Mode     : {args.attack}")
-    print("=" * 55)
-    print("\n  Watch your ESP32 serial monitor for:")
-    print("  [ATTACK] Detected! → mirrored to iot/edge/attacks/#")
-    print("\n  Press Ctrl+C to stop\n")
-
-    # Start stats printer
-    t = threading.Thread(target=_print_stats, daemon=True)
-    t.start()
-
+    client = mqtt.Client(client_id=f"attackgen-{int(time.time())}")
     try:
-        if args.attack in ("udp", "all"):
-            udp_flood(args.target, args.duration)
-            time.sleep(2)
+        client.connect(broker, port)
+    except Exception as e:
+        log.error("Failed to connect to MQTT broker %s:%s — %s", broker, port, e)
+        return False
 
-        if args.attack in ("tcp", "all"):
-            tcp_flood(args.target, args.duration)
-            time.sleep(2)
+    client.loop_start()
 
-        if args.attack in ("burst", "all"):
-            icmp_flood(args.target, args.duration)
-
+    topic = f"iot/{topic_base}/{device_id}"
+    interval = 1.0 / max(rate, 1.0)
+    sent = 0
+    try:
+        for i in range(count):
+            payload = make_payload(device_id, i)
+            client.publish(topic, json.dumps(payload), qos=1)
+            sent += 1
+            log.info("Published attack msg %d/%d to %s", sent, count, topic)
+            time.sleep(interval)
     except KeyboardInterrupt:
-        print("\n\n[STOPPED] Ctrl+C received")
-
+        log.info("Interrupted by user")
     finally:
-        _running = False
-        with _lock:
-            print(f"\n[SUMMARY] Total packets sent: {_sent}")
-        print("[DONE] Check backend for attack records in esp32_realtime.xlsx")
+        client.loop_stop()
+        try:
+            client.disconnect()
+        except Exception:
+            pass
+
+    log.info("Finished publishing %d messages", sent)
+    return True
+
+
+def poll_and_confirm(backend_base: str, device_id: str, confirm: bool = True, poll_interval: float = 2.0, timeout: float = 30.0):
+    if requests is None:
+        log.error("requests not installed. Install with: pip install requests")
+        return False
+
+    end = time.time() + timeout
+    pending_url = f"{backend_base.rstrip('/')}/api/commands/pending/{device_id}"
+    try:
+        while time.time() < end:
+            r = requests.get(pending_url, timeout=5)
+            if r.status_code != 200:
+                log.debug("Pending request returned %s", r.status_code)
+                time.sleep(poll_interval)
+                continue
+
+            data = r.json() or {}
+            commands = data.get("commands", [])
+            if commands:
+                log.info("Found %d pending command(s) for %s", len(commands), device_id)
+                for cmd in commands:
+                    cmd_id = cmd.get("cmd_id")
+                    log.info("Command: %s action=%s target=%s status=%s", cmd_id, cmd.get("action"), cmd.get("target"), cmd.get("status"))
+                    if confirm and cmd_id:
+                        confirm_url = f"{backend_base.rstrip('/')}/api/commands/{cmd_id}/confirm"
+                        payload = {"status": "EXECUTED", "duration_sec": 0.5}
+                        try:
+                            rc = requests.post(confirm_url, json=payload, timeout=5)
+                            log.info("Confirm POST %s -> %s", confirm_url, rc.status_code)
+                        except Exception as e:
+                            log.warning("Failed to POST confirm for %s: %s", cmd_id, e)
+                return True
+
+            time.sleep(poll_interval)
+    except Exception as e:
+        log.error("Error polling backend: %s", e)
+        return False
+
+    log.info("No pending commands found within timeout")
+    return False
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--broker", default="localhost")
+    parser.add_argument("--port", type=int, default=1883)
+    parser.add_argument("--device", default="ESP32E-01")
+    parser.add_argument("--topic", choices=["flows", "mirror"], default="flows")
+    parser.add_argument("--rate", type=float, default=5.0)
+    parser.add_argument("--count", type=int, default=100)
+    parser.add_argument("--confirm", action="store_true")
+    parser.add_argument("--backend", default="http://localhost:5000")
+    args = parser.parse_args()
+
+    log.info("Starting attack generator: broker=%s:%s device=%s topic=%s rate=%.1f count=%d", args.broker, args.port, args.device, args.topic, args.rate, args.count)
+
+    ok = publish_attacks(args.broker, args.port, args.topic, args.device, args.rate, args.count)
+    if not ok:
+        log.error("Publishing failed; aborting")
+        sys.exit(1)
+
+    # Give backend a moment to process and publish commands
+    if args.confirm:
+        log.info("Polling backend for pending commands to confirm")
+        poll_and_confirm(args.backend, args.device, confirm=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,431 @@
+AI-BASED SANDBOX FOR ANALYZING IOT NETWORK
+
+1. Executive Summary
+This project is an IoT anomaly detection sandbox designed to collect, analyze, classify and visualize network flow and sensor activity from edge devices. The sandbox provides an isolated environment where IoT traffic can be monitored and evaluated without interfering with a production network.
+
+The system combines:
+- ESP32-based edge sensing and feature extraction,
+- MQTT communication for live telemetry transfer,
+- Flask backend services for ingestion and API exposure,
+- CSV persistence for runtime storage,
+- anomaly detection using statistical and ML-based logic,
+- and a React dashboard for live visualization.
+
+The current implementation uses two active CSV files:
+- backend/dataset/realtime_esp32.csv
+- backend/dataset/esp32_sensors.csv
+
+This storage model keeps flow records in one place while preserving attack/normal classification using the decision field.
+
+2. Problem Statement
+The project addresses the need for a lightweight IoT monitoring and anomaly detection environment that can:
+- capture traffic data from edge devices,
+- detect suspicious or abnormal patterns,
+- separate normal traffic from attack traffic,
+- monitor sensor health and environmental conditions,
+- and present the live system state through a dashboard.
+
+3. Objectives
+The primary objectives are to:
+- collect real-time network flow and sensor data from ESP32 devices,
+- use anomaly detection logic based on feature-based analysis and TinyML inference,
+- store data in a simple and maintainable format,
+- provide REST API access for real-time data consumption,
+- present the results on a web dashboard.
+
+4. System Architecture
+
+Component | Responsibility
+app.py | Application startup and orchestration
+server.py | Flask + SocketIO app creation and backend server setup
+mqtt_handler.py | MQTT broker connection, subscription and message routing
+routes.py | REST API endpoints for stats, flows, sensors and health
+realtime_esp32.csv | Combined normal + attack flow storage
+esp32_sensors.csv | Sensor data storage
+Dashboard.jsx | Real-time dashboard visualization
+.env | Frontend API configuration
+
+5. Sandbox Concept
+The sandbox provides an isolated environment where IoT network traffic can be captured, analyzed, classified and monitored without interfering with production traffic.
+
+The layered model is:
+
+Edge Layer
+ESP32 captures network traffic and sensors, extracts features, computes Z-score values, runs TinyML inference, and publishes results through MQTT.
+
+Sandbox Backend
+The backend receives MQTT messages, validates payloads, stores relevant data to CSV, and exposes it through REST APIs.
+
+ML Analysis
+Attack detection and anomaly validation are performed using feature-based analysis, statistical thresholds and confidence/probability values.
+
+Dashboard
+The frontend reads the API and visualizes attack rates, flow trends, device state and sensor readings.
+
+5.a Sandbox Environment — Detailed Definition
+This subsection defines the sandbox components, network topology, isolation, and run-time configuration required to reproduce and test the project in a safe, repeatable environment.
+
+- Purpose: Provide an isolated testbed that mimics an IoT deployment without risking production devices or networks.
+- Physical / Virtual Components:
+  - Edge devices: ESP32 (real or simulated) running the feature-extraction and TinyML inference code (edge_device/src and edge_device platform).
+  - MQTT Broker: a broker reachable from edge devices and the backend (e.g., Mosquitto, EMQX, HiveMQ). Broker may run locally, on a VM, or in Docker.
+  - Backend: Flask application (backend/server.py, backend/app.py) that subscribes to broker topics and exposes REST and SocketIO endpoints.
+  - Frontend: React app (frontend/src) connecting to backend APIs and SocketIO for live updates.
+  - Storage: CSV files under backend/dataset (realtime_esp32.csv, esp32_sensors.csv) and optional model files under backend/models.
+
+- Network Topology and Isolation:
+  - Recommended: run the broker and backend inside a dedicated Docker network or on an isolated VLAN to avoid exposing test telemetry to production DHCP/DNS services.
+  - Use firewall rules / host-only networks when using virtual machines. If running locally, restrict broker bind address to 127.0.0.1 or a dedicated test interface.
+
+- Ports and Services (default used by repo):
+  - MQTT broker: 1883 (unencrypted), 8883 (TLS) if configured
+  - Backend (Flask): 5000 (HTTP) and SocketIO namespace on the same port
+  - Frontend dev server: 3000 (Vite) or as configured in frontend/package.json
+
+- Configuration & Secrets:
+  - Broker credentials (user/password) are optional for local testing but recommended for any network-exposed broker.
+  - Broker URL and backend API URL are configured via environment variables or the frontend `.env` file. Keep test credentials out of version control.
+
+- Data Retention & Cleanup:
+  - CSV files are the primary runtime store; include a cleanup/rotate script for long-running tests to avoid unbounded growth (e.g., rotate daily or when file > 50MB).
+
+- Reproducible Run Steps (minimal):
+  1. Start a local MQTT broker (mosquitto) bound to 127.0.0.1:1883 or a Docker container.
+     - Docker example:
+       docker run --rm -p 1883:1883 eclipse-mosquitto
+  2. Start the backend from `backend/`:
+     - python server.py
+  3. Start the frontend dev server from `frontend/`:
+     - npm install
+     - npm run dev
+  4. Run a device simulator or flash an ESP32. To simulate, use `backend/attack_generator.py` or `backend/attack_sensor.py` with `--broker <BROKER>` and `--backend http://127.0.0.1:5000`.
+
+- Safety & Best Practices:
+  - Never point test devices at a public broker without authentication.
+  - Use rate limits on simulators to avoid overwhelming the broker and backend.
+  - Tag all simulated telemetry with a `test_run_id` field to enable filtering when merging with longer-term logs.
+
+
+6. Edge vs Backend vs Frontend Responsibilities
+
+Edge / ESP32
+- packet capture
+- feature extraction
+- Z-score calculation
+- TinyML inference
+- sensor acquisition
+- MQTT publishing
+
+Backend
+- MQTT ingestion
+- data validation
+- CSV persistence
+- API services
+- statistics generation
+- device status tracking
+- dashboard communication
+
+Frontend
+- dashboard rendering
+- charts and visual summaries
+- attack statistics
+- sensor readings
+- device status and alerts
+
+7. Data Flow
+ESP32
+  |
+  v
+Network Flow + Sensor Data
+  |
+  v
+Feature Extraction and Local Inference
+  |
+  v
+MQTT Broker
+  |
+  v
+mqtt_handler.py
+  |
+  v
+Payload Validation
+  |
+  v
+CSV Storage
+  |
+  v
+REST API
+  |
+  v
+React Dashboard
+
+8. MQTT Communication Architecture
+The MQTT module is one of the central components of this system. It connects the edge device to the backend and handles real-time message ingestion.
+
+Data path:
+ESP32 -> MQTT Broker -> mqtt_handler.py -> validation -> CSV storage -> REST API -> React Dashboard
+
+The handler subscribes to:
+- iot/flows/#
+- iot/sensors/#
+- iot/status/#
+
+Each message is decoded from JSON, validated, and routed according to topic. Flow payloads are written to realtime_esp32.csv, while sensor payloads are written to esp32_sensors.csv.
+
+8.a MQTT Process — Detailed Definition
+This subsection describes the expected message flow, topic naming conventions, payload schemas, QoS choices, broker considerations, and the backend validation/processing pipeline.
+
+- Topic Namespace and Purpose:
+  - `iot/flows/<device_id>`: flow-level telemetry messages (one message per evaluated network flow). Use `iot/flows/ESP32E-01` for device-scoped publishing.
+  - `iot/sensors/<device_id>`: periodic sensor readings: temp, humidity, heat_index, battery, etc.
+  - `iot/status/<device_id>`: heartbeat/status messages (ONLINE/OFFLINE/BOOT) and health metadata.
+  - `iot/commands/<device_id>` (optional): backend → device command channel (not used for ingestion).
+
+- Payload Schemas (JSON) — minimal required fields shown.
+  - Flow message (`iot/flows/<device_id>`):
+    {
+      "timestamp": "2026-08-11T12:34:56Z",
+      "device_id": "ESP32E-01",
+      "flow_id": "uuid-or-hash",
+      "features": {"f1": 0.12, "f2": 3.4, "...": ...},
+      "z_score": 2.34,
+      "tinyml_decision": "ATTACK" | "NORMAL",
+      "confidence": 0.87,
+      "pkt_proto": "TCP" | "UDP" | "ICMP",
+      "src_ip": "192.168.1.20",
+      "dst_ip": "192.168.1.100",
+      "bytes": 124
+    }
+
+  - Sensor message (`iot/sensors/<device_id>`):
+    {
+      "timestamp": "2026-08-11T12:34:56Z",
+      "device_id": "ESP32E-01",
+      "temperature_c": 23.5,
+      "humidity": 41.2,
+      "heat_index": 24.1,
+      "battery": 3.95
+    }
+
+  - Status message (`iot/status/<device_id>`):
+    {
+      "timestamp": "2026-08-11T12:34:50Z",
+      "device_id": "ESP32E-01",
+      "status": "ONLINE",
+      "tinyml_ready": true,
+      "rssi": -30,
+      "heap": 230000
+    }
+
+- QoS, Retain and Ordering:
+  - Use QoS 0 for high-rate telemetry when best-effort is acceptable.
+  - Use QoS 1 for flows when delivery confirmation matters for analysis. Sensor and status messages can be QoS 0 or 1 depending on reliability requirements.
+  - Do not retain flow messages. Retaining status messages (last known state) can be useful for the device status endpoint.
+
+- Broker Security & Deployment Notes:
+  - For local testing: unsecured broker on loopback is acceptable.
+  - For networked deployments: enable authentication, TLS (port 8883), topic ACLs and IP/network restrictions.
+
+- Backend Processing Pipeline (mqtt_handler.py) — step-by-step:
+  1. Broker connection: establish a client that subscribes to `iot/flows/#`, `iot/sensors/#`, `iot/status/#` with configured QoS.
+  2. On message receive: parse topic to extract `message_type` and `device_id`.
+  3. JSON decode: attempt to decode payload. If invalid JSON → log + increment malformed counter + drop (or push to quarantine store).
+  4. Schema validation: check presence and types of required fields. If schema fails → add to error log and return a 4xx-like handling event.
+  5. Enrich message: add ingestion timestamp, source broker IP, and `test_run_id` when available.
+  6. Route to storage: flows → `realtime_esp32.csv` (append row with canonical columns), sensors → `esp32_sensors.csv`, status → device status cache and optionally to CSV.
+  7. Emit updates: after successful storage, push a SocketIO event and update in-memory stats for `/api/stats`.
+
+- Validation & Error Handling:
+  - Maintain counters for: total_received, malformed_json, schema_errors, storage_failures, processed.
+  - On CSV write failure: retry with exponential backoff and if persistent, write to a local dead-letter file for manual reconciliation.
+  - Log full payload for schema errors to `backend/logs/malformed/<timestamp>.json` for offline analysis.
+
+- Example pseudocode for the handler loop:
+  - subscribe(topics)
+  - on_message(topic, payload):
+      type, device = parse_topic(topic)
+      try: obj = json.loads(payload)
+      except: record_malformed(payload); return
+      if not validate(obj, schema[type]): record_schema_error(obj); return
+      row = to_csv_row(type, obj)
+      append_csv(dataset_path(type), row)
+      push_socketio_update(type, obj)
+
+- Simulation & Testing:
+  - Use `attack_generator.py` or `attack_sensor.py` to publish realistic messages at configurable rates.
+  - Use `mosquitto_pub` to push single messages for unit tests. Example flow publish:
+    mosquitto_pub -h 127.0.0.1 -t "iot/flows/ESP32E-01" -m '{"timestamp":"2026-08-11T12:34:56Z","device_id":"ESP32E-01","flow_id":"f1","features":{"f1":0.1},"tinyml_decision":"NORMAL","confidence":0.5}'
+
+With these additions, the report now documents a reproducible sandbox environment and a complete MQTT message processing lifecycle.
+
+9. Machine Learning / Anomaly Detection
+This project is AI-based because it performs anomaly detection using feature-based network analysis and ML inference rather than simple raw logging.
+
+Key ML components:
+- 22 network features used for flow analysis
+- Z-score as a statistical anomaly pre-filter
+- TinyML inference on the ESP32 edge device
+- backend validation of classification results
+- attack/normal classification using the decision field
+- confidence score for decision reliability
+- anomaly probability for attack likelihood
+
+This means the system is not only storing telemetry; it is actively evaluating whether traffic is normal or anomalous.
+
+10. Two-File Storage Architecture
+The current storage model has been simplified to reduce duplication and keep the architecture maintainable.
+
+Current design:
+realtime_esp32.csv
+  |
+  +-- NORMAL
+  +-- ATTACK
+
+The classification is represented using:
+- decision = NORMAL
+- decision = ATTACK
+
+This is the main reason there is no need for separate files such as:
+- esp32_attacks.csv
+- esp32_normal.csv
+
+All flow records are kept in one file and filtered according to their decision value when needed. This gives one source of truth for flow data while preserving classification information.
+
+11. Sensor Analysis
+Sensor readings are stored in:
+- backend/dataset/esp32_sensors.csv
+
+These readings include:
+- timestamp
+- device_id
+- temperature
+- humidity
+- heat_index
+- status
+
+This sensor dataset enables trend analysis, alerts and dashboard-based monitoring.
+
+12. API Endpoints
+The active backend API includes the following endpoints from routes.py:
+
+Endpoint | Purpose
+/api/health | Backend health endpoint
+/api/stats | Overall statistics summary
+/api/flows/recent?n=100 | Recent flow data
+/api/flows/attacks?n=100 | Attack-only records
+/api/sensor/recent?n=30 | Recent sensor readings
+/api/device/status | Device status and heartbeat summary
+
+13. Problems Encountered and Solutions
+
+Problem: Flask 500 errors
+Cause: Several API routes did not handle empty malformed input safely.
+Solution: Added protective error handling and graceful response logic.
+Result: The backend no longer crashes on empty or invalid request data.
+
+Problem: CSV storage duplication
+Cause: Attack, normal and Excel files created multiple storage paths and duplicate data flows.
+Solution: Consolidated flow storage into realtime_esp32.csv.
+Result: One source of truth for flow data and lower storage overhead.
+
+Problem: MQTT ingestion failure
+Cause: Messages were not correctly validated and routed by topic.
+Solution: Added mqtt_handler.py with topic-based routing and payload validation.
+Result: Live flow and sensor messages can be ingested for processing.
+
+Problem: Frontend connectivity issues
+Cause: Backend URL mismatch and field mapping caused Dashboard.jsx to fail or show empty values.
+Solution: Corrected the backend configuration and aligned frontend field usage.
+Result: Backend and frontend data exchange became more stable.
+
+Problem: Storage model complexity
+Cause: Duplicate CSV files and old Excel export logic created unnecessary operational overhead.
+Solution: Removed the extra storage pattern and kept only two active CSV files.
+Result: Simpler, more maintainable data architecture.
+
+14. Testing and Verification
+The backend and CSV storage layer were verified using direct Python validation and Flask test-client checks.
+
+Current verification status:
+- Backend API: VERIFIED
+- CSV storage: VERIFIED
+- MQTT ingestion: PARTIALLY VERIFIED
+- Frontend integration: NEEDS LIVE VERIFICATION
+- End-to-end system: NOT YET FULLY VERIFIED
+
+Verification results:
+- Flask API starts: PASS
+- /api/stats returns HTTP 200: PASS
+- Flow CSV read: PASS
+- Sensor CSV read: PASS
+- Recent flows count returned: 2
+- Recent sensors count returned: 2
+
+Observed values:
+- stats_status = 200
+- flows total = 2965
+- sensors total = 2939
+- recent flow count = 2
+- recent sensor count = 2
+
+Important note:
+The backend verification confirms that the Flask API can successfully read from the consolidated two-file storage model and return valid responses. End-to-end MQTT-to-dashboard verification remains the next validation step.
+
+15. Current Limitations
+The system is close to a working live pipeline, but some important limitations remain.
+
+Current limitation: transport-layer protocol classification
+The ESP32 logs show that Wi-Fi frames are being captured, but TCP, UDP and ICMP counters are not consistently populated in the current capture path. This means protocol-level classification still needs refinement.
+
+Low-traffic sampling limitation
+A large proportion of samples are low-volume traffic entries. This reduces the meaningful signal quality of the flow dataset and should be improved in future iterations.
+
+Frontend live verification gap
+The Flask API and storage layer are validated, but the full data path from ESP32 to React dashboard is not yet proven in a live end-to-end run.
+
+16. Edge Device Runtime Status
+Examples from the project logs indicate that the edge side is actively running:
+
+Metric | Example
+Evaluated flows | 659
+Attacks | 13
+Normal | 646
+TinyML runs | 659
+WiFi RSSI | -23 dBm
+Heap | ~233 KB
+MQTT | YES
+TinyML ready | YES
+
+These values show that the ESP32 component is functioning and generating telemetry, even though live end-to-end dashboard validation is still pending.
+
+17. Recommended Next Technical Step
+The next priority is end-to-end validation of the full pipeline:
+
+ESP32 -> MQTT Broker -> Flask MQTT Handler -> realtime_esp32.csv / esp32_sensors.csv -> REST API -> React Dashboard
+
+Validation checklist:
+1. New ESP32 flow reaches CSV
+2. New sensor reading reaches CSV
+3. API returns the updated record
+4. Dashboard displays the new record
+5. Attack/normal counters update live
+6. ESP32 status changes from UNKNOWN to ONLINE
+7. Attack rate no longer shows NaN
+
+18. Final Assessment
+The project has a verified backend and a simplified two-file storage architecture. The current evidence supports that the API and CSV layer are working correctly.
+
+However, the full system should not yet be described as fully functional because the final end-to-end MQTT-to-dashboard integration is still under live validation.
+
+19. Project Status
+Status: Backend and two-file storage architecture verified; end-to-end MQTT-to-dashboard integration under final validation.
+
+20. Future Improvements
+- complete live MQTT-to-dashboard validation,
+- improve packet protocol classification,
+- reduce low-traffic sampling noise,
+- improve ESP32 status reporting,
+- fix final dashboard issues such as NaN attack percentage,
+- document deployment and demo workflow for final presentation.
+
+End of Report

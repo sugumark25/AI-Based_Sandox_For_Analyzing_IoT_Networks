@@ -7,6 +7,9 @@
 #include "packet_monitor.h"
 #include "wifi_setup.h"
 #include "sensor_reader.h"
+#include "tinyml_inference.h"
+
+extern EdgeInference edgeAI;
 
 // ── Topics ─────────────────────────────────────────────
 char TOPIC_FLOW[64];
@@ -105,7 +108,22 @@ bool mqttConnect()
 
         mqttClient.subscribe(TOPIC_ALERT);
         mqttClient.subscribe(TOPIC_COMMANDS);  // Subscribe to blocking commands
-        mqttClient.publish(TOPIC_STATUS, "{\"status\":\"online\"}");
+
+        StaticJsonDocument<256> doc;
+        doc["device_id"] = DEVICE_ID;
+        doc["status"] = "ONLINE";
+        doc["state"] = "ONLINE";
+        doc["mqtt"] = true;
+        doc["mqtt_connected"] = true;
+        doc["wifi_rssi"] = WiFi.RSSI();
+        doc["uptime"] = millis() / 1000;
+        doc["tinyml_ready"] = edgeAI.isReady();
+        doc["timestamp"] = millis();
+        doc["ts"] = millis();
+
+        char payload[256];
+        serializeJson(doc, payload, sizeof(payload));
+        mqttClient.publish(TOPIC_STATUS, payload);
     }
     else
     {

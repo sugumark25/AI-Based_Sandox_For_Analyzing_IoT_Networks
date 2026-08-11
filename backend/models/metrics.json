@@ -13,6 +13,9 @@
     ]
   ],
   "decision_threshold": 0.4900000000000003,
+  "ae_threshold": 0.006666645873337984,
   "xgb_weight": 0.9500000000000004,
-  "ae_weight": 0.0499999999999996
+  "ae_weight": 0.0499999999999996,
+  "train_samples": 140042,
+  "xgb_val_accuracy": 0.7453
 }

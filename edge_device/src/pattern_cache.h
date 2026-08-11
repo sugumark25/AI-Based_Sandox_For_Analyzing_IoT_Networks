@@ -87,7 +87,7 @@ public:
                 if (e.hit_count % 10 == 0)
                     save();
 
-                Serial.printf("[CACHE] BLOCKED sim=%.2f type=%s hits=%lu\n",
+                Serial.printf("[CACHE] BLOCKED sim=%.2f type=%s hits=%u\n",
                               sim, e.attack_type, e.hit_count);
 
                 blink();

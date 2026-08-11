@@ -1,37 +1,35 @@
 import { io } from "socket.io-client";
 
-// ✅ Changed port + use 127.0.0.1 (more stable than localhost)
-const BRIDGE_URL =
-  import.meta.env.VITE_BRIDGE_URL || "http://127.0.0.1:5050";
+const API_BASE = "";
+const SOCKET_URL = "";
+const SOCKET_PATH = "/socket.io";
 
-// ── REST helpers ───────────────────────
-
+// ── REST helpers ────────────────────────
 async function _get(path) {
-  const res = await fetch(`${BRIDGE_URL}${path}`);
-
+  const res = await fetch(`${API_BASE}${path}`);
   if (!res.ok) {
     throw new Error(`GET ${path} failed: ${res.status}`);
   }
-
   return res.json();
 }
 
-export const fetchStats         = ()      => _get("/api/stats");
-export const fetchRecent        = (n=100) => _get(`/api/flows/recent?n=${n}`);
-export const fetchAttacks       = (n=100) => _get(`/api/flows/attacks?n=${n}`);
-export const fetchRecentSensors = (n=30)  => _get(`/api/sensor/recent?n=${n}`);
-export const fetchSensorStats   = ()      => _get("/api/sensor/stats");
-export const fetchHealth        = ()      => _get("/api/health");
-export const fetchMirrors       = (limit=50) => _get(`/api/mirror/history?limit=${limit}`);
+export const fetchStats = () => _get("/api/stats");
+export const fetchServiceStatus = () => _get("/api/service/status");
+export const fetchRecent = (n = 100) => _get(`/api/flows/recent?n=${n}`);
+export const fetchAttacks = (n = 100) => _get(`/api/flows/attacks?n=${n}`);
+export const fetchRecentSensors = (n = 30) => _get(`/api/sensor/recent?n=${n}`);
+export const fetchSensorStats = () => _get("/api/sensor/stats");
+export const fetchHealth = () => _get("/api/health");
+export const fetchMirrors = (limit = 50) => _get(`/api/mirror/history?limit=${limit}`);
 
-// ── Socket.IO ─────────────────────────
-
+// ── Socket.IO ───────────────────────────
 let _socket = null;
 
 export function getSocket() {
   if (_socket) return _socket;
 
-  _socket = io(BRIDGE_URL, {
+  _socket = io(SOCKET_URL || undefined, {
+    path: SOCKET_PATH,
     transports: ["websocket", "polling"],
     reconnection: true,
     reconnectionDelay: 2000,

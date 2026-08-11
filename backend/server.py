@@ -1,156 +1,123 @@
-import os, time, random, threading, joblib
-from flask import Flask
+"""
+server.py
+=========
+Flask application factory and configuration.
+
+Initializes:
+  1. Flask app with CORS
+  2. SocketIO for real-time updates
+  3. API routes
+  4. MQTT subscriber
+"""
+
+import os
+import logging
+from flask import Flask, jsonify
 from flask_cors import CORS
-from flask_socketio import SocketIO, emit
-from routes import api_bp
-from utils.feature_extraction import extract_features
+from flask_socketio import SocketIO
 
-app = Flask(__name__)
-app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "iot-secret-2024")
+log = logging.getLogger("server")
 
-# ✅ KEEP CORS (already correct)
-CORS(app, resources={r"/*": {"origins": "*"}})
+socketio = None
 
-# ✅ KEEP SOCKET (just minor stability tweak)
-socketio = SocketIO(
-    app,
-    cors_allowed_origins="*",
-    async_mode="eventlet",
-    logger=False,
-    engineio_logger=False
-)
 
-# ✅ REGISTER API ROUTES
-app.register_blueprint(api_bp, url_prefix="/api")
-
-# ─────────────────────────────────────────────────────
-# MODEL PATHS
-# ─────────────────────────────────────────────────────
-MODEL_DIR   = os.path.join(os.path.dirname(__file__), "models")
-SCALER_PATH = os.path.join(MODEL_DIR, "scaler.pkl")
-
-# ─────────────────────────────────────────────────────
-# SIMULATION DATA
-# ─────────────────────────────────────────────────────
-_NORMAL = {"duration":0.5,"src_pkts":12,"dst_pkts":8,"src_bytes":1200,
-           "dst_bytes":900,"proto":"tcp","conn_state":"SF"}
-
-_ATTACKS = [
-    {"duration":0.001,"src_pkts":5000,"dst_pkts":10,"src_bytes":1_500_000,
-     "dst_bytes":500,"proto":"udp","conn_state":"S0","_label":"DDoS"},
-    {"duration":0.001,"src_pkts":2,"dst_pkts":0,"src_bytes":40,
-     "dst_bytes":0,"proto":"tcp","conn_state":"REJ","_label":"Port Scan"},
-    {"duration":1.2,"src_pkts":50,"dst_pkts":300,"src_bytes":2000,
-     "dst_bytes":120_000,"proto":"tcp","conn_state":"SF",
-     "num_failed_logins":8,"_label":"Botnet C2"},
-    {"duration":0.02,"src_pkts":1,"dst_pkts":0,"src_bytes":60,
-     "dst_bytes":0,"proto":"icmp","conn_state":"S0","_label":"ICMP Sweep"},
-]
-
-def _noise(d):
-    out = d.copy()
-    for k in ("src_bytes","dst_bytes","src_pkts","dst_pkts"):
-        if k in out:
-            out[k] = float(out[k]) * random.uniform(0.8, 1.25)
-    return out
-
-# ─────────────────────────────────────────────────────
-# SIMULATION LOOP
-# ─────────────────────────────────────────────────────
-def _simulate():
-    scaler   = None
-    detector = None
-
-    while True:
-        if scaler is None or detector is None:
-            try:
-                scaler   = joblib.load(SCALER_PATH)
-                from anomaly_detector import get_detector
-                detector = get_detector()
-            except Exception:
-                scaler = detector = None
-
-        is_attack = random.random() < 0.22
-        tmpl      = random.choice(_ATTACKS) if is_attack else _NORMAL.copy()
-        sim_label = tmpl.get("_label", "Attack") if is_attack else "Normal"
-        raw       = _noise(tmpl)
-
-        result = None
-        if scaler and detector:
-            try:
-                vec    = extract_features(raw)
-                vec_sc = scaler.transform(vec.reshape(1, -1))[0]
-                result = detector.predict_single(vec_sc)
-            except Exception:
-                result = None
-
-        if result is None:
-            p = random.uniform(0.55, 0.99) if is_attack else random.uniform(0.01, 0.44)
-            result = {
-                "is_attack":   p >= 0.5,
-                "confidence":  round(abs(p - 0.5) + 0.5, 4),
-                "probability": round(p, 4),
-                "xgb_prob":    round(p, 4),
-                "ae_recon_err":round(random.uniform(0, 0.5), 6),
-                "ae_threshold":0.12,
-            }
-
-        socketio.emit("network_event", {
-            **result,
-            "sim_label":    sim_label,
-            "device_id":    f"ESP32-{random.randint(1, 3):02d}",
-            "anomaly_score":round(
-                random.uniform(3, 7.5) if is_attack
-                else random.uniform(0.1, 1.8), 2),
-            "packet_rate":  round(
-                (raw.get("src_pkts", 1) + raw.get("dst_pkts", 0))
-                / max(raw.get("duration", 0.5), 0.001), 1),
-            "byte_rate":    round(
-                (raw.get("src_bytes", 0) + raw.get("dst_bytes", 0))
-                / max(raw.get("duration", 0.5), 0.001), 1),
-        })
-
-        time.sleep(0.6)
-
-# ─────────────────────────────────────────────────────
-# SOCKET EVENTS
-# ─────────────────────────────────────────────────────
-@socketio.on("connect")
-def on_connect():
-    emit("status", {"message": "Connected to IoT Anomaly Detection server"})
-
-@socketio.on("predict_live")
-def on_predict_live(data):
-    try:
-        scaler   = joblib.load(SCALER_PATH)
-        detector = __import__("anomaly_detector").get_detector()
-        vec_sc   = scaler.transform(extract_features(data).reshape(1, -1))[0]
-        emit("prediction_result", detector.predict_single(vec_sc))
-    except Exception as e:
-        emit("prediction_error", {"error": str(e)})
-
-# ─────────────────────────────────────────────────────
-# ROOT
-# ─────────────────────────────────────────────────────
-@app.route("/")
-def index():
-    return {"service": "IoT Anomaly Detection API", "version": "1.0.0"}
-
-# ─────────────────────────────────────────────────────
-# APP FACTORY
-# ─────────────────────────────────────────────────────
 def create_app():
-    threading.Thread(target=_simulate, daemon=True, name="Simulation").start()
+    """Create and configure the Flask application."""
+    global socketio
+    app = Flask(__name__)
+
+    # ── Configuration ──────────────────────────────────────────
+    app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "iot-sandbox-secret-2024")
+    app.config["JSON_SORT_KEYS"] = False
+
+    # ── CORS ───────────────────────────────────────────────────
+    CORS(app, resources={
+        r"/api/*": {
+            "origins": [
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+                "http://localhost:3000",
+                "http://127.0.0.1:3000",
+                "*"  # Allow all origins (for development)
+            ],
+            "methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+            "allow_headers": ["Content-Type", "Authorization"],
+        }
+    })
+
+    # ── SocketIO (for real-time updates) ───────────────────────
+    socketio = SocketIO(
+        app,
+        cors_allowed_origins="*",
+        async_mode="threading",
+        logger=False,
+        engineio_logger=False,
+    )
+
+    # ── Register blueprints ────────────────────────────────────
+    try:
+        from routes import api_bp
+        app.register_blueprint(api_bp, url_prefix="/api")
+        log.info("✅  Registered API blueprint")
+    except ImportError as e:
+        log.error("❌  Failed to import routes: %s", e)
+        raise
+
+    # ── SocketIO events (optional) ─────────────────────────────
+    @socketio.on("connect")
+    def on_connect():
+        log.info("📱 Client connected: %s", socketio.server.environ.get("REMOTE_ADDR"))
+        socketio.emit("server_response", {"data": "Connected to server"})
+
+    @socketio.on("disconnect")
+    def on_disconnect():
+        log.info("📱 Client disconnected")
+
+    @app.route("/", methods=["GET"])
+    def root():
+        return jsonify({
+            "service": "IoT Sandbox Backend",
+            "version": "1.0",
+            "message": "Use /api/ for backend endpoints",
+        }), 200
+
     return app, socketio
 
-# ─────────────────────────────────────────────────────
-# RUN
-# ─────────────────────────────────────────────────────
+
+def emit_socket_event(event: str, data: dict, namespace=None, broadcast=True) -> bool:
+    """Emit a Socket.IO event if the server is initialized."""
+    if socketio is None:
+        log.debug("Socket.IO server not initialized, skipping emit: %s", event)
+        return False
+    try:
+        socketio.emit(event, data, namespace=namespace, broadcast=broadcast)
+        return True
+    except Exception as e:
+        log.debug("Failed to emit Socket.IO event %s: %s", event, e)
+        return False
+
+
+def stop_server() -> bool:
+    """Stop the SocketIO server if it is running."""
+    if socketio is None:
+        return False
+    try:
+        socketio.stop()
+        log.info("✅ Socket.IO server stop requested")
+        return True
+    except Exception as e:
+        log.debug("Could not stop Socket.IO server cleanly: %s", e)
+        return False
+
+
 if __name__ == "__main__":
-    threading.Thread(target=_simulate, daemon=True).start()
-
-    # ✅ FIX: RUN ON PORT 5001 (matches frontend)
-    port = int(os.getenv("PORT", 5001))
-
-    print(f"\n🚀 Server → http://localhost:{port}")
-    socketio.run(app, host="0.0.0.0", port=port, debug=False)
+    # For testing only
+    logging.basicConfig(level=logging.INFO)
+    app, socketio = create_app()
+    socketio.run(
+        app,
+        host="0.0.0.0",
+        port=5000,
+        debug=False,
+        allow_unsafe_werkzeug=True,
+    )

@@ -309,8 +309,9 @@ For detailed troubleshooting, see `BLOCKING_SYSTEM_CHECKLIST.md`.
 │   ├── block_manager.py          # Command persistence layer
 │   ├── attack_analyzer.py        # Attack classification engine
 │   ├── anomaly_detector.py       # ML models (XGBoost + AE)
-│   ├── mqtt_subscriber.py        # MQTT listener
-│   ├── realtime_collector.py     # CSV data storage
+│   ├── mqtt_handler.py           # Central MQTT listener and CSV/ML pipeline
+│   ├── legacy/
+│   │   └── mqtt_subscriber.LEGACY.py  # Legacy standalone MQTT subscriber (do not run with app.py)
 │   ├── models/                   # Trained ML models
 │   ├── dataset/                  # Training datasets
 │   ├── data/                     # SQLite database (auto-created)

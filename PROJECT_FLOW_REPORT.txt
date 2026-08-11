@@ -1,0 +1,130 @@
+AI-Based Sandbox for Analyzing IoT Network - Project Flow Report
+===============================================================
+
+1. Overview
+-----------
+This project is an IoT security sandbox that combines an ESP32 edge device, a Python backend, and a React frontend dashboard. The goal is to detect anomalous network behavior, classify attacks, and execute automated blocking commands while preserving a reliable command audit trail.
+
+2. Core Components
+------------------
+- Edge device: `edge_device/`
+  - C++/Arduino ESP32 firmware captures packet flow data.
+  - Performs local anomaly detection and sends telemetry via MQTT.
+  - Receives block commands via MQTT and executes packet filtering.
+
+- Backend: `backend/`
+  - Python Flask/Sanic-style service with REST API and MQTT subscriber.
+  - Handles attack analysis, command generation, persistence, and status tracking.
+  - Stores flow records in CSV and commands in SQLite (`backend/data/blocking_commands.db`).
+
+- Frontend: `frontend/`
+  - React dashboard that displays flow metrics, alerts, device status, and block history.
+  - Communicates with the backend API and Socket.IO for live updates.
+
+- MQTT broker
+  - Mediates communication between ESP32 and backend.
+  - Topics include: `iot/flows/#`, `iot/sensors/#`, `iot/status/#`, `iot/mirror/#`, `iot/block/#`, `iot/commands/{device_id}`.
+
+3. End-to-End Processing Flow
+-----------------------------
+
+3.1 Edge Device Capture
+- The ESP32 captures network flow details such as packet counts, byte rates, connection counts, protocol flags, jitter, and z-score.
+- The edge may perform local ML inference and mark suspicious flows with `decision: ATTACK` and confidence metadata.
+- The ESP32 publishes flow telemetry to MQTT on topics like `iot/flows/{device_id}`.
+
+3.2 Backend Ingestion and Storage
+- The backend MQTT handler in `backend/mqtt_handler.py` subscribes to `iot/flows/#` and receives flow JSON payloads.
+- `_handle_flow()` validates payloads, ignores generated/simulated records, and appends each flow row to `backend/dataset/realtime_esp32.csv`.
+- If a valid flow includes attack data, the backend performs additional ML analysis.
+
+3.3 Backend ML Inference and Attack Decision
+- The backend loads a scaler from `backend/models/scaler.pkl` and an anomaly detector from `backend/anomaly_detector.py`.
+- It extracts features from the flow payload via `backend/utils/feature_extraction.py`.
+- The model predicts whether the flow is an attack.
+- If the edge device labelled the flow as `ATTACK` but the backend model disagrees, the system still honors the edge decision and proceeds to blocking logic.
+
+3.4 Attack Classification and Command Generation
+- `backend/attack_analyzer.py` classifies the attack type based on flow features.
+- Attack types include: `DDoS`, `PortScan`, `ICMP_Sweep`, `Botnet_C2`, and `Generic_Attack`.
+- If the attack confidence is above threshold, it generates a blocking action such as `block_ip`, `block_proto`, `block_port`, or `drop_traffic_pattern`.
+- The backend creates a command via `backend/block_manager.py` and stores it in SQLite with status `PENDING`.
+
+3.5 Command Delivery
+- The backend attempts to publish the command to MQTT on `iot/commands/{device_id}`.
+- If publishing succeeds, the command is marked as `SENT`; otherwise, it remains `PENDING`.
+
+3.6 ESP32 Command Execution
+- The ESP32 device polls or receives MQTT commands and applies packet filtering rules.
+- After executing a command, the device confirms execution back to the backend through the REST API or MQTT status path.
+- The backend updates the command status to `EXECUTED` or `FAILED` and records history.
+
+4. Backend Command Lifecycle
+----------------------------
+- `PENDING`  : Command created and awaiting delivery or manual confirmation.
+- `SENT`     : Backend delivered the command to the device.
+- `EXECUTED` : Device reported successful execution and the block is active.
+- `FAILED`   : Device reported a failure or the command could not be applied.
+
+5. Key Backend Endpoints
+------------------------
+- `POST /api/commands/create`
+  - Creates a manual blocking command.
+  - Payload includes `device_id`, `action`, `target`, `reason`, and optional `attack_data`.
+
+- `GET /api/commands/pending/<device_id>`
+  - Returns pending commands for the given device.
+  - Marks pending commands as `SENT` when retrieved.
+
+- `POST /api/commands/<cmd_id>/confirm`
+  - Device confirms execution of a command.
+  - Accepts `status` = `EXECUTED` or `FAILED`, and optional `duration_sec`.
+
+- `GET /api/blocks/history`
+  - Returns command history, including executed and failed actions.
+
+- `GET /api/blocks/summary`
+  - Returns counts of commands by status and pending age range.
+
+6. Data and Persistence
+-----------------------
+- Flow telemetry is stored in `backend/dataset/realtime_esp32.csv`.
+- Sensor telemetry is stored in `backend/dataset/esp32_sensors.csv`.
+- Commands are persisted in `backend/data/blocking_commands.db`.
+- The SQLite schema includes `blocking_commands`, `block_history`, and `mirrored_samples`.
+
+7. Project Work and Execution Path
+----------------------------------
+
+7.1 Run Backend
+- Start backend with `python backend/app.py` or `python backend/server.py`.
+- The backend launches Flask API and optionally starts the MQTT subscriber.
+- In simulation mode, it generates synthetic flows and attack events.
+
+7.2 Run Frontend
+- Install dependencies with `npm install` in `frontend/`.
+- Start the dashboard with `npm start`.
+- The UI connects to the backend and shows live metrics.
+
+7.3 Deploy ESP32
+- Configure Wi-Fi and backend host in the ESP32 firmware.
+- Upload the firmware using Arduino IDE or PlatformIO.
+- The ESP32 sends flows, receives commands, and reports block status.
+
+8. Additional Notes
+-------------------
+- The project supports both edge-generated attack signals and backend ML inference.
+- The backend can be used as an authority for command generation, while the edge assists with early detection.
+- The command manager ensures any generated blocking actions are auditable and recoverable.
+- For safety, commands can be reviewed in the dashboard before execution if manual approval is added.
+
+9. Recommended Monitoring
+-------------------------
+- Check MQTT broker logs for topic activity.
+- Inspect `backend/dataset/realtime_esp32.csv` for flow ingestion.
+- Query `backend/data/blocking_commands.db` to verify command creation and status.
+- Use the React dashboard to observe alerts and blocks in real time.
+
+10. Conclusion
+--------------
+This project is an end-to-end IoT attack detection and response system. It processes raw device flows, performs hybrid ML-based anomaly detection, classifies and generates block commands, and persists the command lifecycle for audit and execution tracking.

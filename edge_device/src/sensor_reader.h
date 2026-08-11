@@ -109,7 +109,7 @@ inline bool sensorTick() {
         sensorFailCount++;
         latestReading.valid = false;
 
-        Serial.printf("[SENSOR] Read FAILED (fail=%lu ok=%lu)\n",
+        Serial.printf("[SENSOR] Read FAILED (fail=%u ok=%u)\n",
                       sensorFailCount, sensorReadCount);
 
         return false;
@@ -130,7 +130,7 @@ inline bool sensorTick() {
     sensorReadCount++;
 
     Serial.printf(
-        "[SENSOR] Temp=%.1f°C  Hum=%.1f%%  HeatIdx=%.1f°C  %s  (#%lu)\n",
+        "[SENSOR] Temp=%.1f°C  Hum=%.1f%%  HeatIdx=%.1f°C  %s  (#%u)\n",
         tempC,
         humidity,
         latestReading.heat_index_c,
